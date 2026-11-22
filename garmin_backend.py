@@ -51,7 +51,9 @@ from webauthn.helpers.structs import (
 from garmin_sync import DB_PATH, init_db, login, sync_activities, sync_day
 from youtube_sync import napravi_router as napravi_youtube_router
 from linkovi_spremi import napravi_router as napravi_linkovi_router
+from galerije import napravi_pohranu
 from galerije import napravi_router as napravi_galerije_router
+from potrosnja import napravi_router as napravi_potrosnja_router
 from garmin_rute import napravi_zapis, je_ruta_tip, MIN_UDALJENOST_M
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -116,6 +118,9 @@ app.include_router(napravi_linkovi_router(db_fs, provjeri_admina))
 
 # Galerije za klijente (privatni R2 + javni linkovi po tokenu) - vidi galerije.py
 app.include_router(napravi_galerije_router(db_fs, provjeri_admina))
+
+# Potrošnja aplikacije (Firestore, R2, Render) za pregled na dashboardu - vidi potrosnja.py
+app.include_router(napravi_potrosnja_router(provjeri_admina, FIREBASE_CREDENTIALS_PATH, pohrana_tvornica=napravi_pohranu))
 
 
 def posalji_dan_u_firestore(conn, dan: str):
