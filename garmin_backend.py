@@ -775,14 +775,14 @@ def push_vrijeme_debug():
     return {"lat": VREME_LAT, "lon": VREME_LON, "rezultat": dohvati_vrijeme_sutra()}
 
 
-# ==================== VEČERNJI PREGLED (push u 20h) ====================
+# ==================== VEČERNJI PREGLED (push u 21h) ====================
 @app.get("/push/vecernji-pregled")
 def push_vecernji_pregled(cron: bool = False, x_cron_secret: str | None = Header(default=None)):
     """Šalje push sa sutrašnjim eventima iz svih povezanih kalendara i prognozom.
 
     Bez parametra (?cron=0) šalje odmah, uvijek - za ručno testiranje.
     S ?cron=1 (GitHub Actions poziva češće tijekom večeri) šalje TEK kad je
-    zagrebački sat >= 20:00 i samo JEDNOM dnevno - tako ne ovisi o tome u koliko
+    zagrebački sat >= 21:00 i samo JEDNOM dnevno - tako ne ovisi o tome u koliko
     sati GitHub stvarno pokrene posao, i ne propušta dan ako jedan poziv zakasni."""
     if CRON_SECRET and x_cron_secret != CRON_SECRET:
         raise HTTPException(status_code=401, detail="Neispravna tajna.")
@@ -793,7 +793,7 @@ def push_vecernji_pregled(cron: bool = False, x_cron_secret: str | None = Header
     zapis_ref = db_fs.collection("security").document("push-vecernji-pregled")
 
     if cron:
-        if sada.hour < 20:
+        if sada.hour < 21:
             return {"ok": True, "preskoceno": "prerano", "zagreb": sada.strftime("%H:%M")}
         zapis = zapis_ref.get()
         if zapis.exists and zapis.to_dict().get("zadnjiDatum") == danas_str:
