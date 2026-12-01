@@ -16,7 +16,11 @@ Ključevi u R2 (u istom privatnom bucketu):
   g/{gid}/o/{id}.{ext}   original
   g/{gid}/m/{id}.webp    srednja (prikaz, ~2048 px)
   g/{gid}/t/{id}.webp    mala (mreža, ~480 px)
-  g/{gid}/manifest.json  popis fotki (da se pri svakom otvaranju ne čita stotine zapisa iz Firestorea)
+  g/{gid}/manifest.json  popis fotki i mapa (da se pri svakom otvaranju ne čita stotine zapisa iz Firestorea)
+
+Mape ("Dan 1", "Finale"...) su samo oznake u manifestu: m["mape"] = [{"id", "n", "s"}] (s = skrivena),
+a fotka ima polje "a" = id mape. Fotke se u R2 nikad ne premještaju. Skrivene mape i njihove fotke
+klijent ne vidi ni ne može preuzeti (javni_manifest ih izbacuje).
   z/{gid}/{hash}.zip     složeni ZIP-ovi (u R2 postavi pravilo: briši z/ nakon 7 dana)
 
 Env varijable (Render): R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET
@@ -60,6 +64,8 @@ TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 ID_RE = re.compile(r"^[a-f0-9]{12,32}$")
 BOJA_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 REF_RE = re.compile(r"^[A-Za-z0-9_-]{1,24}$")
+MAPA_RE = re.compile(r"^[a-z0-9]{4,16}$")
+MAX_MAPA = 50
 
 
 # ---------------------------------------------------------------- pomoćno
@@ -413,7 +419,22 @@ def napravi_router(db_fs, provjeri_admina, pohrana_tvornica=napravi_pohranu) -> 
         return izlaz
 
     def kompaktno(f: dict) -> dict:
-        return {k: f.get(k) for k in ("i", "n", "w", "h", "c", "t", "s", "d")}
+        return {k: f.get(k) for k in ("i", "n", "w", "h", "c", "t", "s", "d", "a")}
+
+    # ---------- mape
+    def mape_od(m: dict) -> list:
+        return m.get("mape") or []
+
+    def javni_manifest(gid: str) -> dict:
+        """Ono što klijent smije vidjeti: bez skrivenih mapa i fotki u njima."""
+        m = manifest_od(gid)
+        skrivene = {x["id"] for x in mape_od(m) if x.get("s")}
+        fotke = [f for f in m["fotke"] if f.get("a") not in skrivene] if skrivene else m["fotke"]
+        return {"verzija": m["verzija"], "fotke": fotke, "mape": [{"id": x["id"], "n": x["n"]} for x in mape_od(m) if not x.get("s")]}
+
+    def osvjezi_dokument(gid: str, m: dict):
+        kolekcija().document(gid).update({"verzija": m["verzija"], "izmijenjeno": fb().SERVER_TIMESTAMP})
+        predmemorija_galerija.clear()
 
     # ---------- statistika
     def zabiljezi(gid: str, g: dict, request: Request, vrsta: str, ref: str | None = None, fid: str | None = None):
@@ -579,8 +600,14 @@ def napravi_router(db_fs, provjeri_admina, pohrana_tvornica=napravi_pohranu) -> 
                 "i": fid, "e": ext, "n": str(f.get("ime", fid))[:200], "w": sirina, "h": visina, "c": boja,
                 "t": "raw" if ext in RAW_EXT else "foto", "s": velicina, "d": str(f.get("snimljeno", ""))[:25],
             })
+        mapa = tijelo.get("mapa") or None
         with brave[gid]:
             m = manifest_od(gid, osvjezi=True)
+            if mapa is not None:
+                if not any(x["id"] == mapa for x in mape_od(m)):
+                    raise HTTPException(status_code=400, detail="Mapa više ne postoji. Osvježi stranicu.")
+                for n in novi:
+                    n["a"] = mapa
             postojeci = {x["i"] for x in m["fotke"]}
             m["fotke"] += [n for n in novi if n["i"] not in postojeci]
             spremi_manifest(gid, m)
@@ -599,7 +626,62 @@ def napravi_router(db_fs, provjeri_admina, pohrana_tvornica=napravi_pohranu) -> 
         admin(authorization)
         galerija_admin(gid)
         m = manifest_od(gid, osvjezi=True)
-        return {"verzija": m["verzija"], "fotke": m["fotke"], "urlovi": urlovi_slika(gid, m, [x["i"] for x in m["fotke"]], "t")}
+        return {"verzija": m["verzija"], "fotke": m["fotke"], "mape": mape_od(m),
+                "urlovi": urlovi_slika(gid, m, [x["i"] for x in m["fotke"]], "t")}
+
+    @router.post("/galerije/{gid}/mape")
+    def spremi_mape(gid: str, tijelo: dict, authorization: str | None = Header(default=None)):
+        """Cijeli popis mapa odjednom (dodavanje, preimenovanje, redoslijed, skrivanje, brisanje).
+        Fotke iz obrisane mape ostaju u galeriji, samo bez mape."""
+        admin(authorization)
+        galerija_admin(gid)
+        ulaz = tijelo.get("mape")
+        if not isinstance(ulaz, list) or len(ulaz) > MAX_MAPA:
+            raise HTTPException(status_code=400, detail=f"Najviše {MAX_MAPA} mapa.")
+        mape, vidjeni = [], set()
+        for x in ulaz:
+            x = x if isinstance(x, dict) else {}
+            naziv = re.sub(r"\s+", " ", str(x.get("n", ""))).strip()[:60]
+            if not naziv:
+                raise HTTPException(status_code=400, detail="Mapa mora imati naziv.")
+            mid = str(x.get("id") or "")
+            if not MAPA_RE.match(mid) or mid in vidjeni:
+                mid = secrets.token_hex(4)
+            vidjeni.add(mid)
+            mape.append({"id": mid, "n": naziv, "s": bool(x.get("s"))})
+        with brave[gid]:
+            m = manifest_od(gid, osvjezi=True)
+            m["mape"] = mape
+            for f in m["fotke"]:
+                if f.get("a") and f["a"] not in vidjeni:
+                    f.pop("a", None)
+            spremi_manifest(gid, m)
+        osvjezi_dokument(gid, m)
+        return {"ok": True, "mape": mape, "verzija": m["verzija"]}
+
+    @router.post("/galerije/{gid}/fotke/premjesti")
+    def premjesti_fotke(gid: str, tijelo: dict, authorization: str | None = Header(default=None)):
+        admin(authorization)
+        galerija_admin(gid)
+        ids = {str(i) for i in (tijelo.get("ids") or []) if ID_RE.match(str(i))}
+        if not ids:
+            raise HTTPException(status_code=400, detail="Nema odabranih fotki.")
+        mapa = tijelo.get("mapa") or None
+        with brave[gid]:
+            m = manifest_od(gid, osvjezi=True)
+            if mapa is not None and not any(x["id"] == mapa for x in mape_od(m)):
+                raise HTTPException(status_code=400, detail="Mapa ne postoji.")
+            premjesteno = 0
+            for f in m["fotke"]:
+                if f["i"] in ids:
+                    if mapa:
+                        f["a"] = mapa
+                    else:
+                        f.pop("a", None)
+                    premjesteno += 1
+            spremi_manifest(gid, m)
+        osvjezi_dokument(gid, m)
+        return {"ok": True, "premjesteno": premjesteno, "verzija": m["verzija"]}
 
     @router.post("/galerije/{gid}/fotke/obrisi")
     def obrisi_fotke(gid: str, tijelo: dict, authorization: str | None = Header(default=None)):
@@ -658,7 +740,7 @@ def napravi_router(db_fs, provjeri_admina, pohrana_tvornica=napravi_pohranu) -> 
         gid, g = galerija_po_tokenu(token)
         if g.get("pinHash") and not pristup_vrijedi(x_pristup, gid):
             return {"trebaPin": True, "naziv": g.get("naziv", ""), "klijent": g.get("klijent", "")}
-        m = manifest_od(gid)
+        m = javni_manifest(gid)
         fotke = [kompaktno(f) for f in m["fotke"]]
         prvi = [f["i"] for f in m["fotke"][:36]]
         naslovna = g.get("naslovnaId") if any(f["i"] == g.get("naslovnaId") for f in m["fotke"]) else (prvi[0] if prvi else None)
@@ -668,7 +750,7 @@ def napravi_router(db_fs, provjeri_admina, pohrana_tvornica=napravi_pohranu) -> 
             "instagram": g.get("instagram", ""), "poruka": g.get("poruka", ""),
             "preuzimanje": g.get("preuzimanje", "otvoreno"), "brojFotki": len(fotke), "verzija": m["verzija"],
             "naslovnaId": naslovna, "naslovnaUrl": urlovi_slika(gid, m, [naslovna], "m").get(naslovna) if naslovna else None,
-            "fotke": fotke, "urlovi": urlovi_slika(gid, m, prvi, "t"),
+            "fotke": fotke, "mape": m["mape"], "urlovi": urlovi_slika(gid, m, prvi, "t"),
         }
 
     @router.post("/javno/g/{token}/pin")
@@ -690,7 +772,7 @@ def napravi_router(db_fs, provjeri_admina, pohrana_tvornica=napravi_pohranu) -> 
         provjeri_pristup(gid, g, x_pristup)
         vrsta = "m" if tijelo.get("v") == "m" else "t"
         ids = [str(i) for i in (tijelo.get("ids") or [])][:60]
-        return {"urlovi": urlovi_slika(gid, manifest_od(gid), ids, vrsta)}
+        return {"urlovi": urlovi_slika(gid, javni_manifest(gid), ids, vrsta)}
 
     def provjeri_preuzimanje(g: dict):
         if g.get("preuzimanje", "otvoreno") != "otvoreno":
@@ -703,7 +785,7 @@ def napravi_router(db_fs, provjeri_admina, pohrana_tvornica=napravi_pohranu) -> 
         provjeri_pristup(gid, g, x_pristup)
         provjeri_preuzimanje(g)
         fid = str(tijelo.get("id", ""))
-        f = next((x for x in manifest_od(gid)["fotke"] if x["i"] == fid), None)
+        f = next((x for x in javni_manifest(gid)["fotke"] if x["i"] == fid), None)
         if not f:
             raise nepostojeca()
         zabiljezi(gid, g, request, "preuzimanje", fid=fid)
@@ -717,7 +799,7 @@ def napravi_router(db_fs, provjeri_admina, pohrana_tvornica=napravi_pohranu) -> 
         provjeri_preuzimanje(g)
         if MAX_ZIP_BAJTOVA <= 0:
             raise HTTPException(status_code=410, detail="ZIP preuzimanje je isključeno. Preuzmi fotografije pojedinačno ili u mapu.")
-        m = manifest_od(gid)
+        m = javni_manifest(gid)
         zeljeni = tijelo.get("ids")
         if zeljeni is None:
             odabrane = list(m["fotke"])
@@ -768,7 +850,7 @@ def napravi_router(db_fs, provjeri_admina, pohrana_tvornica=napravi_pohranu) -> 
         gid, g = galerija_po_tokenu(token)
         if g.get("pinHash"):
             raise nepostojeca()
-        m = manifest_od(gid)
+        m = javni_manifest(gid)
         fid = g.get("naslovnaId") or (m["fotke"][0]["i"] if m["fotke"] else None)
         if not fid or not any(f["i"] == fid for f in m["fotke"]):
             raise nepostojeca()
