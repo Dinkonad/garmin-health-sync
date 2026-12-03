@@ -9,6 +9,9 @@ SIGURNOSNI MODEL (najvažnije):
     nije istekla i (ako je postavljen PIN) klijent ima valjanu dozvolu.
   * Sve /galerije/... rute (upload, brisanje, postavke) traže Firebase token vlasnika (provjeri_admina).
   * Fotke se u R2 spremaju u 3 oblika: original (privatno), srednja i mala WebP verzija za prikaz.
+  * Video (MP4/MOV/M4V/WebM): original se sprema kakav jest, a srednja i mala WebP su sličica (poster)
+    koju napravi preglednik pri uploadu. Veliki videi idu u R2 u dijelovima (multipart), svaki dio izravno
+    iz preglednika; backend samo potpiše dijelove i na kraju ih spoji (ETag-ove sam pročita iz R2).
   * Za svaku nepostojeću / istekao / neobjavljenu galeriju vraća se ISTA greška 404, da se ne može
     saznati postoji li token.
 
@@ -44,12 +47,17 @@ from fastapi.responses import RedirectResponse
 
 IZVORNI_EXT = {"jpg", "jpeg", "png", "webp", "heic", "heif", "tif", "tiff"}
 RAW_EXT = {"cr2", "cr3", "nef", "arw", "dng", "orf", "rw2", "raf", "srw", "pef"}
-DOZVOLJENI_EXT = IZVORNI_EXT | RAW_EXT
+VIDEO_EXT = {"mp4", "mov", "m4v", "webm"}
+DOZVOLJENI_EXT = IZVORNI_EXT | RAW_EXT | VIDEO_EXT
 TIP_SADRZAJA = {
     "jpg": "image/jpeg", "png": "image/png", "webp": "image/webp", "heic": "image/heic", "heif": "image/heif",
-    "tif": "image/tiff",
+    "tif": "image/tiff", "mp4": "video/mp4", "mov": "video/quicktime", "m4v": "video/x-m4v", "webm": "video/webm",
 }
 MAX_ORIGINAL_BAJTOVA = 500 * 1024 * 1024
+MAX_VIDEO_BAJTOVA = 4 * 1024 * 1024 * 1024    # 4 GB po videu
+VIDEO_DIO = 32 * 1024 * 1024                  # dio pri uploadu velikog videa (R2: svi dijelovi iste veličine osim zadnjeg)
+VIDEO_JEDNIM_PUTOM = 64 * 1024 * 1024         # manji videi idu jednim PUT-om
+UPLOAD_DIO_VRIJEME = 24 * 3600                # potpis dijela vrijedi 24 h (spora veza)
 # ZIP se slaže na Renderu i šalje u R2, a Render naplaćuje taj odlazni promet (besplatno je samo 5 GB mjesečno).
 # Zato je server ZIP ISKLJUČEN: preglednik sam sprema fotke (mapa / pojedinačne datoteke / galerija mobitela).
 # Uključuje se samo ako se na Renderu izričito postavi ZIP_MAX_MB (npr. 300).
@@ -131,6 +139,41 @@ class Pohrana:
         if naziv_preuzimanja:
             params["ResponseContentDisposition"] = pozadina_ime(naziv_preuzimanja)
         return self.s3.generate_presigned_url("get_object", Params=params, ExpiresIn=istice_s)
+
+    def potpisi_video(self, kljuc: str, istice_s: int, tip: str) -> str:
+        """Link za gledanje u pregledniku (inline). MOV/M4V se šalju kao video/mp4 da ih pušta i Chrome."""
+        return self.s3.generate_presigned_url("get_object", Params={"Bucket": self.bucket, "Key": kljuc, "ResponseContentType": tip},
+                                              ExpiresIn=istice_s)
+
+    # multipart upload iz preglednika
+    def zapocni_multipart(self, kljuc: str, tip: str) -> str:
+        return self.s3.create_multipart_upload(Bucket=self.bucket, Key=kljuc, ContentType=tip)["UploadId"]
+
+    def potpisi_dio(self, kljuc: str, upload_id: str, broj: int, istice_s: int) -> str:
+        return self.s3.generate_presigned_url("upload_part", Params={"Bucket": self.bucket, "Key": kljuc, "UploadId": upload_id,
+                                                                     "PartNumber": broj}, ExpiresIn=istice_s, HttpMethod="PUT")
+
+    def zavrsi_multipart(self, kljuc: str, upload_id: str, ocekivano_dijelova: int):
+        dijelovi, marker = [], None
+        while True:
+            argumenti = {"Bucket": self.bucket, "Key": kljuc, "UploadId": upload_id}
+            if marker:
+                argumenti["PartNumberMarker"] = marker
+            o = self.s3.list_parts(**argumenti)
+            dijelovi += [{"ETag": d["ETag"], "PartNumber": d["PartNumber"]} for d in o.get("Parts", [])]
+            if not o.get("IsTruncated"):
+                break
+            marker = o.get("NextPartNumberMarker")
+        dijelovi.sort(key=lambda d: d["PartNumber"])
+        if [d["PartNumber"] for d in dijelovi] != list(range(1, ocekivano_dijelova + 1)):
+            raise ValueError(f"stiglo {len(dijelovi)} od {ocekivano_dijelova} dijelova")
+        self.s3.complete_multipart_upload(Bucket=self.bucket, Key=kljuc, UploadId=upload_id, MultipartUpload={"Parts": dijelovi})
+
+    def odustani_multipart(self, kljuc: str, upload_id: str):
+        try:
+            self.s3.abort_multipart_upload(Bucket=self.bucket, Key=kljuc, UploadId=upload_id)
+        except Exception:  # noqa: BLE001  (već završen / ne postoji)
+            pass
 
     # čitanje / pisanje
     def head(self, kljuc: str):
@@ -419,7 +462,7 @@ def napravi_router(db_fs, provjeri_admina, pohrana_tvornica=napravi_pohranu) -> 
         return izlaz
 
     def kompaktno(f: dict) -> dict:
-        return {k: f.get(k) for k in ("i", "n", "w", "h", "c", "t", "s", "d", "a")}
+        return {k: f.get(k) for k in ("i", "n", "w", "h", "c", "t", "s", "d", "a", "v")}
 
     # ---------- mape
     def mape_od(m: dict) -> list:
@@ -559,19 +602,58 @@ def napravi_router(db_fs, provjeri_admina, pohrana_tvornica=napravi_pohranu) -> 
             ext = "jpg" if ext == "jpeg" else ("tif" if ext == "tiff" else ext)
             if ext not in DOZVOLJENI_EXT:
                 raise HTTPException(status_code=400, detail=f"Format .{ext or '?'} nije podržan.")
+            video = ext in VIDEO_EXT
             velicina = int(d.get("velicina", 0))
-            if velicina <= 0 or velicina > MAX_ORIGINAL_BAJTOVA:
-                raise HTTPException(status_code=400, detail="Datoteka je prevelika (najviše 500 MB).")
+            if velicina <= 0 or velicina > (MAX_VIDEO_BAJTOVA if video else MAX_ORIGINAL_BAJTOVA):
+                raise HTTPException(status_code=400, detail="Video je prevelik (najviše 4 GB)." if video else "Datoteka je prevelika (najviše 500 MB).")
             fid = secrets.token_hex(8)
             tip_o = TIP_SADRZAJA.get(ext, "application/octet-stream")
             p = pohrana()
+            kljuc_o = f"g/{gid}/o/{fid}.{ext}"
+            if video and velicina > VIDEO_JEDNIM_PUTOM:
+                upload_id = p.zapocni_multipart(kljuc_o, tip_o)
+                broj = -(-velicina // VIDEO_DIO)
+                original = {"multipart": {"uploadId": upload_id, "dio": VIDEO_DIO,
+                                          "urlovi": [p.potpisi_dio(kljuc_o, upload_id, n, UPLOAD_DIO_VRIJEME) for n in range(1, broj + 1)]}}
+            else:
+                original = {"url": p.potpisi_put(kljuc_o, tip_o, UPLOAD_DIO_VRIJEME if video else 3600), "tip": tip_o}
             izlaz.append({
                 "id": fid, "ext": ext,
-                "o": {"url": p.potpisi_put(f"g/{gid}/o/{fid}.{ext}", tip_o), "tip": tip_o},
+                "o": original,
                 "m": {"url": p.potpisi_put(f"g/{gid}/m/{fid}.webp", "image/webp"), "tip": "image/webp"},
                 "t": {"url": p.potpisi_put(f"g/{gid}/t/{fid}.webp", "image/webp"), "tip": "image/webp"},
             })
         return {"datoteke": izlaz}
+
+    def provjeri_multipart_ulaz(gid: str, tijelo: dict):
+        fid, ext = str(tijelo.get("id", "")), str(tijelo.get("ext", "")).lower()
+        upload_id = str(tijelo.get("uploadId", ""))
+        if not ID_RE.match(fid) or ext not in VIDEO_EXT or not 1 <= len(upload_id) <= 1024:
+            raise HTTPException(status_code=400, detail="Neispravan zahtjev.")
+        return f"g/{gid}/o/{fid}.{ext}", upload_id
+
+    @router.post("/galerije/{gid}/multipart/zavrsi")
+    def multipart_zavrsi(gid: str, tijelo: dict, authorization: str | None = Header(default=None)):
+        """Svi dijelovi videa su u R2: spoji ih u jednu datoteku."""
+        admin(authorization)
+        galerija_admin(gid)
+        kljuc, upload_id = provjeri_multipart_ulaz(gid, tijelo)
+        dijelova = int(tijelo.get("dijelova", 0))
+        if not 1 <= dijelova <= 10000:
+            raise HTTPException(status_code=400, detail="Neispravan broj dijelova.")
+        try:
+            pohrana().zavrsi_multipart(kljuc, upload_id, dijelova)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=f"Video nije u potpunosti poslan ({e}). Pokušaj ponovno.")
+        return {"ok": True}
+
+    @router.post("/galerije/{gid}/multipart/odustani")
+    def multipart_odustani(gid: str, tijelo: dict, authorization: str | None = Header(default=None)):
+        admin(authorization)
+        galerija_admin(gid)
+        kljuc, upload_id = provjeri_multipart_ulaz(gid, tijelo)
+        pohrana().odustani_multipart(kljuc, upload_id)
+        return {"ok": True}
 
     @router.post("/galerije/{gid}/fotke")
     def registriraj_fotke(gid: str, tijelo: dict, authorization: str | None = Header(default=None)):
@@ -590,16 +672,24 @@ def napravi_router(db_fs, provjeri_admina, pohrana_tvornica=napravi_pohranu) -> 
             if o is None or p.head(f"g/{gid}/m/{fid}.webp") is None or p.head(f"g/{gid}/t/{fid}.webp") is None:
                 raise HTTPException(status_code=400, detail=f"Fotka {f.get('ime', fid)} nije u potpunosti spremljena. Pokušaj ponovno.")
             velicina = int(o.get("ContentLength", 0))
-            if velicina > MAX_ORIGINAL_BAJTOVA:
+            video = ext in VIDEO_EXT
+            if velicina > (MAX_VIDEO_BAJTOVA if video else MAX_ORIGINAL_BAJTOVA):
                 raise HTTPException(status_code=400, detail="Datoteka je prevelika.")
             sirina, visina = int(f.get("w", 0)), int(f.get("h", 0))
             if not (1 <= sirina <= 100000 and 1 <= visina <= 100000):
                 raise HTTPException(status_code=400, detail="Neispravne dimenzije.")
             boja = f.get("boja") if BOJA_RE.match(str(f.get("boja", ""))) else ""
-            novi.append({
+            zapis = {
                 "i": fid, "e": ext, "n": str(f.get("ime", fid))[:200], "w": sirina, "h": visina, "c": boja,
-                "t": "raw" if ext in RAW_EXT else "foto", "s": velicina, "d": str(f.get("snimljeno", ""))[:25],
-            })
+                "t": "video" if video else ("raw" if ext in RAW_EXT else "foto"), "s": velicina, "d": str(f.get("snimljeno", ""))[:25],
+            }
+            if video:
+                try:
+                    trajanje = float(f.get("trajanje") or 0)
+                except (TypeError, ValueError):
+                    trajanje = 0
+                zapis["v"] = round(trajanje, 1) if 0 < trajanje < 86400 else 0
+            novi.append(zapis)
         mapa = tijelo.get("mapa") or None
         with brave[gid]:
             m = manifest_od(gid, osvjezi=True)
@@ -773,6 +863,19 @@ def napravi_router(db_fs, provjeri_admina, pohrana_tvornica=napravi_pohranu) -> 
         vrsta = "m" if tijelo.get("v") == "m" else "t"
         ids = [str(i) for i in (tijelo.get("ids") or [])][:60]
         return {"urlovi": urlovi_slika(gid, javni_manifest(gid), ids, vrsta)}
+
+    @router.post("/javno/g/{token}/video")
+    def javno_video(token: str, tijelo: dict, request: Request, x_pristup: str | None = Header(default=None)):
+        """Link za gledanje videa u galeriji (strimanje, ne preuzimanje)."""
+        opca_granica(request)
+        gid, g = galerija_po_tokenu(token)
+        provjeri_pristup(gid, g, x_pristup)
+        fid = str(tijelo.get("id", ""))
+        f = next((x for x in javni_manifest(gid)["fotke"] if x["i"] == fid and x.get("t") == "video"), None)
+        if not f:
+            raise nepostojeca()
+        tip = "video/webm" if f["e"] == "webm" else "video/mp4"
+        return {"url": pohrana().potpisi_video(f"g/{gid}/o/{fid}.{f['e']}", SLIKE_VRIJEME, tip)}
 
     def provjeri_preuzimanje(g: dict):
         if g.get("preuzimanje", "otvoreno") != "otvoreno":
