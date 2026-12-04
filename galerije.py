@@ -58,6 +58,8 @@ MAX_VIDEO_BAJTOVA = 4 * 1024 * 1024 * 1024    # 4 GB po videu
 VIDEO_DIO = 32 * 1024 * 1024                  # dio pri uploadu velikog videa (R2: svi dijelovi iste veličine osim zadnjeg)
 VIDEO_JEDNIM_PUTOM = 64 * 1024 * 1024         # manji videi idu jednim PUT-om
 UPLOAD_DIO_VRIJEME = 24 * 3600                # potpis dijela vrijedi 24 h (spora veza)
+POGLEDI_ODGODA_S = 60      # pregledi pojedinih fotki skupljaju se u memoriji i jednom u minuti upišu (štedi Firestore upise)
+POGLED_PONOVNO_S = 6 * 3600   # isti posjetitelj ista fotka: broji se jednom u 6 h
 # ZIP se slaže na Renderu i šalje u R2, a Render naplaćuje taj odlazni promet (besplatno je samo 5 GB mjesečno).
 # Zato je server ZIP ISKLJUČEN: preglednik sam sprema fotke (mapa / pojedinačne datoteke / galerija mobitela).
 # Uključuje se samo ako se na Renderu izričito postavi ZIP_MAX_MB (npr. 300).
@@ -360,6 +362,11 @@ def napravi_router(db_fs, provjeri_admina, pohrana_tvornica=napravi_pohranu) -> 
     zip_semafor = threading.Semaphore(1)          # veliki odabiri: jedan po jedan
     zip_semafor_mali = threading.Semaphore(2)     # mali odabiri ne čekaju iza velikog ZIP-a
     viđeni_posjeti = {}                           # (gid, posjetitelj) -> zadnji pregled
+    pogledi_red = defaultdict(lambda: defaultdict(int))   # gid -> polje ("fotkaPregleda.<fid>"...) -> još neupisani pomak
+    viđeni_pogledi = {}                           # (gid, posjetitelj, fid) -> vrijeme
+    srca_stanje = {}                              # (gid, posjetitelj, fid) -> True ako je posjetitelj fotku stavio u omiljene
+    pogledi_brava = threading.Lock()
+    pogledi_stanje = {"dretva": False}
 
     # ---------- ovisnosti
     def pohrana() -> Pohrana:
@@ -515,6 +522,32 @@ def napravi_router(db_fs, provjeri_admina, pohrana_tvornica=napravi_pohranu) -> 
                 kolekcija().document(gid).update(promjene)
         except Exception as e:  # noqa: BLE001
             print(f"Galerije: statistika nije zapisana: {e}")
+
+    # ---------- najgledanije fotke i srca (omiljene) po fotki: brojači se skupljaju i upisuju jednom u minuti
+    def isprazni_poglede():
+        with pogledi_brava:
+            red = {gid: {k: n for k, n in v.items() if n} for gid, v in pogledi_red.items()}
+            pogledi_red.clear()
+        for gid, polja in red.items():
+            if not polja:
+                continue
+            try:
+                f = fb()
+                kolekcija().document(gid).update({k: f.Increment(n) for k, n in polja.items()})
+            except Exception as e:  # noqa: BLE001
+                print(f"Galerije: pregledi fotki nisu upisani: {e}")
+
+    def pokreni_praznjenje():
+        if pogledi_stanje["dretva"]:
+            return
+        pogledi_stanje["dretva"] = True
+
+        def petlja():
+            while True:
+                time.sleep(POGLEDI_ODGODA_S)
+                isprazni_poglede()
+
+        threading.Thread(target=petlja, daemon=True).start()
 
     # ================================================================ ADMIN
     def admin(authorization):
@@ -876,6 +909,60 @@ def napravi_router(db_fs, provjeri_admina, pohrana_tvornica=napravi_pohranu) -> 
             raise nepostojeca()
         tip = "video/webm" if f["e"] == "webm" else "video/mp4"
         return {"url": pohrana().potpisi_video(f"g/{gid}/o/{fid}.{f['e']}", SLIKE_VRIJEME, tip)}
+
+    @router.post("/javno/g/{token}/pogled")
+    def javno_pogled(token: str, tijelo: dict, request: Request, x_pristup: str | None = Header(default=None)):
+        """Klijent je fotku gledao preko cijelog ekrana (za "najgledanije fotke")."""
+        opca_granica(request)
+        gid, g = galerija_po_tokenu(token)
+        provjeri_pristup(gid, g, x_pristup)
+        fid = str(tijelo.get("id", ""))
+        if not ID_RE.match(fid) or not any(x["i"] == fid for x in javni_manifest(gid)["fotke"]):
+            raise nepostojeca()
+        kljuc, sada = (gid, posjetitelj_od(request), fid), sada_ts()
+        with pogledi_brava:
+            if sada - viđeni_pogledi.get(kljuc, 0) < POGLED_PONOVNO_S:
+                return {"ok": True}
+            if len(viđeni_pogledi) > 50000:
+                viđeni_pogledi.clear()
+            viđeni_pogledi[kljuc] = sada
+            pogledi_red[gid][f"fotkaPregleda.{fid}"] += 1
+            pogledi_red[gid]["statistika.pregledaFotki"] += 1
+        upisi_brojace()
+        return {"ok": True}
+
+    def upisi_brojace():
+        if POGLEDI_ODGODA_S <= 0:
+            isprazni_poglede()
+        else:
+            pokreni_praznjenje()
+
+    def posjetitelj_od(request: Request) -> str:
+        return hmac.new(tajna(), f"{klijentski_ip(request)}|{request.headers.get('user-agent', '')}".encode(), hashlib.sha256).hexdigest()[:16]
+
+    @router.post("/javno/g/{token}/srce")
+    def javno_srce(token: str, tijelo: dict, request: Request, x_pristup: str | None = Header(default=None)):
+        """Klijent je fotku stavio u omiljene (srce: true) ili maknuo (srce: false). Svaki posjetitelj broji se jednom."""
+        opca_granica(request)
+        gid, g = galerija_po_tokenu(token)
+        provjeri_pristup(gid, g, x_pristup)
+        fid = str(tijelo.get("id", ""))
+        if not ID_RE.match(fid) or not any(x["i"] == fid for x in javni_manifest(gid)["fotke"]):
+            raise nepostojeca()
+        srce = bool(tijelo.get("srce"))
+        kljuc = (gid, posjetitelj_od(request), fid)
+        with pogledi_brava:
+            bilo = srca_stanje.get(kljuc, False)
+            if srce == bilo:
+                return {"ok": True}
+            if len(srca_stanje) > 100000:
+                srca_stanje.clear()
+            srca_stanje[kljuc] = srce
+            pomak = 1 if srce else -1
+            pogledi_red[gid][f"fotkaSrca.{fid}"] += pomak
+            pogledi_red[gid]["statistika.srca"] += pomak
+        upisi_brojace()
+        return {"ok": True}
 
     def provjeri_preuzimanje(g: dict):
         if g.get("preuzimanje", "otvoreno") != "otvoreno":
