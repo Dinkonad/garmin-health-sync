@@ -57,7 +57,8 @@ from potrosnja import napravi_router as napravi_potrosnja_router
 from garmin_rute import napravi_zapis, je_ruta_tip, MIN_UDALJENOST_M
 
 BASE_DIR = Path(__file__).resolve().parent
-ADMIN_EMAIL = "naddinko@gmail.com"
+ADMIN_EMAIL = "naddinko@gmail.com"          # vlasnik: smije sve (Face ID, VAPID)
+SURADNICI_EMAILI = {"nagyphoto7@gmail.com"}   # smiju samo u galerije (isto u Vue appu: config/admin.js i firestore.rules)
 WEBAUTHN_RP_ID = os.getenv("WEBAUTHN_RP_ID", "nagyphotos.netlify.app")
 WEBAUTHN_RP_NAME = "Nagy Photos"
 
@@ -95,8 +96,7 @@ app.add_middleware(
 )
 
 
-def provjeri_admina(authorization: str | None):
-    """Prihvaca samo Firebase ID token prijavljenog admina (isti email kao u Vue appu)."""
+def _dekodiraj_token(authorization: str | None) -> dict:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Nedostaje Authorization token.")
     token = authorization.split(" ", 1)[1]
@@ -104,9 +104,25 @@ def provjeri_admina(authorization: str | None):
         decoded = fb_auth.verify_id_token(token)
     except Exception:
         raise HTTPException(status_code=401, detail="Neispravan ili istekao token.")
+    return decoded
+
+
+def _je_vlasnik(decoded: dict) -> bool:
     # prijava lozinkom/Googleom nosi email; Face ID prijava nosi oznaku "vlasnik" koju backend upisuje
     # u prilagođeni token SAMO nakon uspješne provjere uređaja (običan korisnik je ne može dobiti)
-    if decoded.get("email") != ADMIN_EMAIL and decoded.get("vlasnik") is not True:
+    return str(decoded.get("email") or "").lower() == ADMIN_EMAIL or decoded.get("vlasnik") is True
+
+
+def provjeri_admina(authorization: str | None):
+    """Samo vlasnik (sve rute osim galerija)."""
+    if not _je_vlasnik(_dekodiraj_token(authorization)):
+        raise HTTPException(status_code=403, detail="Nemaš pristup.")
+
+
+def provjeri_galerije(authorization: str | None):
+    """Galerije: vlasnik ili suradnik."""
+    decoded = _dekodiraj_token(authorization)
+    if not _je_vlasnik(decoded) and str(decoded.get("email") or "").lower() not in SURADNICI_EMAILI:
         raise HTTPException(status_code=403, detail="Nemaš pristup.")
 
 
@@ -117,7 +133,7 @@ app.include_router(napravi_youtube_router(db_fs, provjeri_admina, CRON_SECRET, p
 app.include_router(napravi_linkovi_router(db_fs, provjeri_admina))
 
 # Galerije za klijente (privatni R2 + javni linkovi po tokenu) - vidi galerije.py
-app.include_router(napravi_galerije_router(db_fs, provjeri_admina))
+app.include_router(napravi_galerije_router(db_fs, provjeri_galerije))
 
 # Potrošnja aplikacije (Firestore, R2, Render) za pregled na dashboardu - vidi potrosnja.py
 app.include_router(napravi_potrosnja_router(provjeri_admina, FIREBASE_CREDENTIALS_PATH, pohrana_tvornica=napravi_pohranu))
