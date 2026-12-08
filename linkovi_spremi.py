@@ -504,7 +504,9 @@ def pronadi_tekst_s_linkom(tijelo: dict) -> str:
     return _kao_tekst(tijelo.get("url")) or ostalo
 
 
-def napravi_router(db_fs, provjeri_admina) -> APIRouter:
+def napravi_router(db_fs, provjeri_admina, provjeri_spremanje=None) -> APIRouter:
+    # provjeri_spremanje: tko smije spremati link iz appa (vlasnik + suradnici). Ključ prečaca ostaje samo vlasniku.
+    provjeri_spremanje = provjeri_spremanje or provjeri_admina
     router = APIRouter(prefix="/linkovi")
     tajna_ref = lambda: db_fs.collection("linkovi-tajne").document("precac")  # noqa: E731
 
@@ -562,7 +564,7 @@ def napravi_router(db_fs, provjeri_admina) -> APIRouter:
                 tijelo = {"url": tekst}   # običan tekst (ili link) bez JSON-a
 
         if authorization:
-            await run_in_threadpool(provjeri_admina, authorization)
+            await run_in_threadpool(provjeri_spremanje, authorization)
             izvor = "app"
         else:
             predan = x_link_token or tijelo.get("kljuc")

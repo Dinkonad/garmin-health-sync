@@ -58,7 +58,7 @@ from garmin_rute import napravi_zapis, je_ruta_tip, MIN_UDALJENOST_M
 
 BASE_DIR = Path(__file__).resolve().parent
 ADMIN_EMAIL = "naddinko@gmail.com"          # vlasnik: smije sve (Face ID, VAPID)
-SURADNICI_EMAILI = {"nagyphoto7@gmail.com"}   # smiju samo u galerije (isto u Vue appu: config/admin.js i firestore.rules)
+SURADNICI_EMAILI = {"nagyphoto7@gmail.com"}   # smiju samo u galerije i spremati linkove (isto u Vue appu: config/admin.js i firestore.rules)
 WEBAUTHN_RP_ID = os.getenv("WEBAUTHN_RP_ID", "nagyphotos.netlify.app")
 WEBAUTHN_RP_NAME = "Nagy Photos"
 
@@ -120,7 +120,7 @@ def provjeri_admina(authorization: str | None):
 
 
 def provjeri_galerije(authorization: str | None):
-    """Galerije: vlasnik ili suradnik."""
+    """Galerije i spremanje linkova: vlasnik ili suradnik."""
     decoded = _dekodiraj_token(authorization)
     if not _je_vlasnik(decoded) and str(decoded.get("email") or "").lower() not in SURADNICI_EMAILI:
         raise HTTPException(status_code=403, detail="Nemaš pristup.")
@@ -130,7 +130,7 @@ def provjeri_galerije(authorization: str | None):
 app.include_router(napravi_youtube_router(db_fs, provjeri_admina, CRON_SECRET, posalji_push=lambda n, t: posalji_push_svima(n, t)))
 
 # Linkovi: spremanje videa s Instagrama/Facebooka/TikToka... jednim dodirom (iOS Prečac) - vidi linkovi_spremi.py
-app.include_router(napravi_linkovi_router(db_fs, provjeri_admina))
+app.include_router(napravi_linkovi_router(db_fs, provjeri_admina, provjeri_galerije))  # suradnik smije spremati linkove
 
 # Galerije za klijente (privatni R2 + javni linkovi po tokenu) - vidi galerije.py
 app.include_router(napravi_galerije_router(db_fs, provjeri_galerije))
