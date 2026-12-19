@@ -1,0 +1,28 @@
+name: Widget osvježavanje
+
+on:
+  schedule:
+    # svaki sat od 05 do 23 h po Zagrebu (UTC 04-22) - osvježi sažetak zarade za iPhone widget.
+    # App ga osvježava i odmah nakon svake promjene; ovo hvata prijelaz mjeseca i "zarađeno do sada" u Biznis bazi.
+    - cron: '7 4-22 * * *'
+    # odmah iza ponoći: zapamti brojače galerija kao početak dana (za "preuzimanja danas")
+    - cron: '2 23 * * *'
+  workflow_dispatch: {}
+
+jobs:
+  osvjezi:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pozovi backend
+        run: |
+          for pokusaj in 1 2 3; do
+            status=$(curl -s -m 150 -o odgovor.txt -w "%{http_code}" \
+              "${{ vars.BACKEND_URL || 'https://nagy-app.onrender.com' }}/widget/osvjezi-cron" \
+              -H "x-cron-secret: ${{ secrets.CRON_SECRET }}" || echo "000")
+            echo "Pokušaj $pokusaj: HTTP $status"; cat odgovor.txt 2>/dev/null || true; echo
+            if [ "$status" = "200" ]; then exit 0; fi
+            if [ "$status" = "401" ]; then echo "::error::401 - CRON_SECRET u GitHub Secrets se ne podudara s onim na Renderu."; exit 1; fi
+            sleep 20
+          done
+          echo "::error::Backend nije odgovorio nakon 3 pokušaja (zadnji HTTP $status)."
+          exit 1
