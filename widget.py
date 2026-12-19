@@ -110,6 +110,7 @@ def izracunaj_sazetak(prihodi: list[dict], unosi: list[dict], sada: datetime) ->
         "biznisZaradenoDoSadaTekst": eura(b_zarada_sada),
         "biznisSatiMjesec": round(b_sati, 1),
         "biznisSatiDoSada": round(b_sati_sada, 1),
+        "biznisPosto": min(100, round(b_zarada_sada * 100 / b_zarada)) if b_zarada > 0 else 0,
         "azurirano": sada.isoformat(timespec="seconds"),
         "azuriranoTekst": sada.strftime("%d.%m. %H:%M"),
         "linkPrihodi": f"{APP_URL}/admin/prihodi",
@@ -117,6 +118,7 @@ def izracunaj_sazetak(prihodi: list[dict], unosi: list[dict], sada: datetime) ->
     }
 
 
+KORAKA_CILJ = 10000
 DANI = ["Pon", "Uto", "Sri", "Čet", "Pet", "Sub", "Ned"]
 
 
@@ -159,6 +161,17 @@ def sazetak_galerija(galerije: dict[str, dict], pocetak_dana: dict[str, dict]) -
     }
 
 
+def preuzimanja_po_danima(povijest: dict[str, int], ukupno_sada: int, danas: date, dana: int = 7) -> list[int]:
+    """povijest: datum -> ukupna preuzimanja na početku tog dana. Vraća preuzimanja po danu, zadnji je danas."""
+    out = []
+    for i in range(dana - 1, -1, -1):
+        d = danas - timedelta(days=i)
+        pocetak = povijest.get(d.isoformat())
+        kraj = ukupno_sada if i == 0 else povijest.get((d + timedelta(days=1)).isoformat())
+        out.append(max(0, kraj - pocetak) if pocetak is not None and kraj is not None else 0)
+    return out
+
+
 def stanje_galerija(galerije: dict[str, dict]) -> dict[str, dict]:
     out = {}
     for gid, g in galerije.items():
@@ -174,6 +187,8 @@ def sazetak_zdravlja(danas: dict | None, jucer: dict | None) -> dict:
     return {
         "korakaDanas": _cijeli(d.get("steps")),
         "korakaJucer": _cijeli((jucer or {}).get("steps")),
+        "korakaCilj": KORAKA_CILJ,
+        "korakaPosto": min(100, round(_cijeli(d.get("steps")) * 100 / KORAKA_CILJ)),
         "sanSinoc": f"{san // 3600} h {san % 3600 // 60:02d} min" if san else "",
         "sanOcjena": _cijeli(d.get("sleep_score")) or None,
         "bodyBattery": _cijeli(izvor.get("body_battery_high")) or None,
@@ -197,7 +212,7 @@ def sazetak_kalendara(eventi: list[dict], sada: datetime) -> dict:
         if cijeli:
             dan = str(e.get("dan") or "")[:10]
             try:
-                            d = date.fromisoformat(dan)
+                d = date.fromisoformat(dan)
             except ValueError:
                 continue
             if d < danas:
@@ -211,16 +226,32 @@ def sazetak_kalendara(eventi: list[dict], sada: datetime) -> dict:
         if (d - danas).days < 7:
             za_tjedan.add((str(e.get("naslov") or ""), str(e.get("pocetak"))))
         buduci.append((kljuc_vr, cijeli, e))
-    if not buduci:
-        return {"sljedeciTermin": "", "sljedeciTerminKada": "", "terminaTjedan": len(za_tjedan)}
-    kada, cijeli, e = min(buduci, key=lambda x: x[0])
-    razlika = (kada.date() - danas).days
-    dan = "Danas" if razlika == 0 else "Sutra" if razlika == 1 else f"{DANI[kada.weekday()]} {kada.strftime('%d.%m.')}"
-    return {
-        "sljedeciTermin": str(e.get("naslov") or "Termin")[:40],
-        "sljedeciTerminKada": dan if cijeli else f"{dan} {kada.strftime('%H:%M')}",
-        "terminaTjedan": len(za_tjedan),
+    def kada_tekst(kada: datetime, cijeli: bool) -> str:
+        razlika = (kada.date() - danas).days
+        dan = "Danas" if razlika == 0 else "Sutra" if razlika == 1 else f"{DANI[kada.weekday()]} {kada.strftime('%d.%m.')}"
+        return dan if cijeli else f"{dan} {kada.strftime('%H:%M')}"
+
+    buduci.sort(key=lambda x: x[0])
+    iduci, vidjeni = [], set()
+    for kada, cijeli, e in buduci:   # višednevni event je zapisan za svaki dan: prikaži ga jednom
+        kljuc = (str(e.get("naslov") or ""), str(e.get("pocetak")))
+        if kljuc in vidjeni:
+            continue
+        vidjeni.add(kljuc)
+        iduci.append((kada, cijeli, e))
+        if len(iduci) == 3:
+            break
+    out = {
+        "sljedeciTermin": "", "sljedeciTerminKada": "", "terminaTjedan": len(za_tjedan),
+        "terminaDanas": sum(1 for k, _, _ in buduci if k.date() == danas),
     }
+    for n in range(1, 4):
+        out[f"termin{n}Naslov"], out[f"termin{n}Kada"] = "", ""
+    for n, (kada, cijeli, e) in enumerate(iduci, start=1):
+        out[f"termin{n}Naslov"] = str(e.get("naslov") or "Termin")[:40]
+        out[f"termin{n}Kada"] = kada_tekst(kada, cijeli)
+    out["sljedeciTermin"], out["sljedeciTerminKada"] = out["termin1Naslov"], out["termin1Kada"]
+    return out
 
 
 def _vrijeme_biljeske(b: dict) -> float:
@@ -298,10 +329,19 @@ def napravi_router(db_fs, provjeri_admina, cron_secret: str) -> APIRouter:
         stanje_ref = db_fs.collection("widget-tajne").document("galerije-pocetak-dana")
         stanje = stanje_ref.get().to_dict() or {}
         danas = sada.date().isoformat()
+        brojaci = stanje_galerija(galerije)
+        ukupno = sum(x["p"] for x in brojaci.values())
         if stanje.get("datum") != danas:   # prvo osvježavanje u danu: zapamti brojače kao početak dana
-            stanje = {"datum": danas, "galerije": stanje_galerija(galerije)}
+            povijest = dict(stanje.get("povijest") or {})
+            povijest[danas] = ukupno
+            povijest = dict(sorted(povijest.items())[-9:])
+            stanje = {"datum": danas, "galerije": brojaci, "povijest": povijest}
             stanje_ref.set(stanje)
-        return sazetak_galerija(galerije, stanje.get("galerije") or {})
+        out = sazetak_galerija(galerije, stanje.get("galerije") or {})
+        dani = preuzimanja_po_danima(stanje.get("povijest") or {}, ukupno, sada.date())
+        out["galerijePreuzimanja7Dana"] = ",".join(str(x) for x in dani)
+        out["galerijePreuzimanjaTjedan"] = sum(dani)
+        return out
 
     def zdravlje_dio(sada: datetime) -> dict:
         kol = db_fs.collection("zdravlje-dani")
