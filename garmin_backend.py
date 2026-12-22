@@ -52,6 +52,7 @@ from garmin_sync import DB_PATH, init_db, login, sync_activities, sync_day
 from youtube_sync import napravi_router as napravi_youtube_router
 from linkovi_spremi import napravi_router as napravi_linkovi_router
 from widget import napravi_router as napravi_widget_router
+from turnir import napravi_router as napravi_turnir_router
 from galerije import napravi_pohranu
 from galerije import napravi_router as napravi_galerije_router
 from potrosnja import napravi_router as napravi_potrosnja_router
@@ -135,6 +136,9 @@ app.include_router(napravi_linkovi_router(db_fs, provjeri_admina, provjeri_galer
 
 # iPhone widget (Claude aplikacija): sažetak zarade na tajnoj adresi - vidi widget.py
 app.include_router(napravi_widget_router(db_fs, provjeri_admina, CRON_SECRET))
+
+# Turnir: uvoz rasporeda utakmica sa stranice turnira - vidi turnir.py
+app.include_router(napravi_turnir_router(provjeri_admina))
 
 # Galerije za klijente (privatni R2 + javni linkovi po tokenu) - vidi galerije.py
 app.include_router(napravi_galerije_router(db_fs, provjeri_galerije))
