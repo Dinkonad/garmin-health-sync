@@ -964,6 +964,42 @@ def napravi_router(db_fs, provjeri_admina, pohrana_tvornica=napravi_pohranu) -> 
         upisi_brojace()
         return {"ok": True}
 
+    @router.post("/javno/g/{token}/ocjena")
+    def javno_ocjena(token: str, tijelo: dict, request: Request, x_pristup: str | None = Header(default=None)):
+        """Klijent ocjenjuje cijelu galeriju (1-5 zvjezdica) i po želji ostavi komentar i ime.
+        Jedan uređaj ima jednu ocjenu: ponovno slanje je mijenja. Galerija drži zbroj i broj ocjena za prosjek."""
+        ogranicivac.provjeri(f"ocjena:{klijentski_ip(request)}", 8, 600)
+        gid, g = galerija_po_tokenu(token)
+        provjeri_pristup(gid, g, x_pristup)
+        try:
+            zvjezdice = int(tijelo.get("zvjezdice"))
+        except (TypeError, ValueError):
+            zvjezdice = 0
+        if not 1 <= zvjezdice <= 5:
+            raise HTTPException(status_code=400, detail="Ocjena mora biti od 1 do 5 zvjezdica.")
+        uredaj = str(tijelo.get("uredaj", ""))
+        if not re.match(r"^[A-Za-z0-9_-]{16,64}$", uredaj):
+            raise HTTPException(status_code=400, detail="Neispravan zahtjev.")
+        komentar = str(tijelo.get("komentar") or "").strip()[:1000]
+        ime = str(tijelo.get("ime") or "").strip()[:60]
+        oid = hmac.new(tajna(), f"ocjena|{gid}|{uredaj}".encode(), hashlib.sha256).hexdigest()[:24]
+        ref_g = kolekcija().document(gid)
+        ref_o = ref_g.collection("ocjene").document(oid)
+        with brave[gid]:
+            staro = ref_o.get()
+            stara = (staro.to_dict() or {}).get("zvjezdice") if staro.exists else None
+            ref_o.set({
+                "zvjezdice": zvjezdice, "komentar": komentar, "ime": ime,
+                "uredaj": uredaj_iz_ua(request.headers.get("user-agent", "")),
+                "vrijeme": fb().SERVER_TIMESTAMP,
+                **({} if staro.exists else {"prvoVrijeme": fb().SERVER_TIMESTAMP}),
+            }, merge=True)
+            promjene = {"ocjena.zbroj": fb().Increment(zvjezdice - (stara or 0)), "ocjena.zadnja": fb().SERVER_TIMESTAMP}
+            if stara is None:
+                promjene["ocjena.broj"] = fb().Increment(1)
+            ref_g.update(promjene)
+        return {"ok": True}
+
     def provjeri_preuzimanje(g: dict):
         if g.get("preuzimanje", "otvoreno") != "otvoreno":
             raise HTTPException(status_code=403, detail="Preuzimanje će biti omogućeno nakon uplate.")
